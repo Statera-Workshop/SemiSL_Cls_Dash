@@ -1,0 +1,17 @@
+{
+ "name": "semib_dash",
+ "group": "SEMISL_B",
+ "stage": "S-train",
+ "verdict": "pass",
+ "reason": "converged, above the supervised-only reference",
+ "metric": "test top-1 (36 classes)",
+ "value": 0.8986,
+ "chance": 0.8574,
+ "first10_loss": 0.78698,
+ "last10_loss": 0.08494,
+ "gpu_h": 0.039,
+ "gpu": "1",
+ "seed": 777,
+ "date": "2026-12-24 16:01",
+ "notes": "Dash (Xu et al. 2021): FixMatch whose unlabelled samples are selected by a dynamic loss threshold rho_t = C gamma^-(t-1) rho_hat (C 1.0001, gamma 1.27, t = stage of 1/10 of the steps, rho_hat = mean labelled loss after warm-up); 4000 steps; seed 777"
+}
