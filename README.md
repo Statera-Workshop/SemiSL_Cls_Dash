@@ -3,7 +3,7 @@
 <!-- registry:begin (Physical AI Model Taxonomy & Registry v1.3, 13.5) -->
 | Registry field | Value |
 | --- | --- |
-| Primary function | `perception.classification` |
+| Primary function | `perception.observed_attribute` |
 | Learning paradigm (method) | semi_supervised |
 | weights_origin | workshop (trained here) |
 | evidence_level | smoke |
