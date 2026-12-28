@@ -46,15 +46,34 @@ NOTES = {
     "classmix": "ClassMix (Olsson et al. 2021): mean teacher (0.99); mask = pixels of a random half of the classes the "
                 "teacher predicts in frame A, A pasted over B, CE to the mixed teacher labels weighted by the "
                 "fraction of confident pixels (p > 0.968)",
+    "sntg": "SNTG (Luo et al. 2018): mean teacher (0.999, MSE consistency, ramp-up to 10) + smooth neighbours on the "
+            "teacher graph: pairs with the same teacher label pulled together, others pushed beyond margin 1 "
+            "(normalised 128-d features, weight 0.4 x ramp)",
+    "dst": "DST (Chen et al. 2022) Debiased Self-Training: the classifier head is trained on labels only, a separate "
+           "pseudo-label head on strong views with FixMatch pseudo-labels (threshold 0.95) from the classifier head; "
+           "Workshop: no worst-case adversarial head",
+    "debiaspl": "DebiasPL (Wang et al. 2022): FixMatch whose pseudo-labels come from logits adjusted by -0.5 log of "
+                "the EMA (0.999) of the mean unlabelled prediction, plus the same adaptive margin in the strong loss",
+    "mpl": "Meta Pseudo Labels (Pham et al. 2021), first-order: the teacher (CE on labels + UDA consistency) makes hard "
+           "pseudo-labels on strong views for the student; the teacher gets the feedback h x CE(teacher, "
+           "pseudo-label) with h = student labelled loss before - after its update. Evaluated = student",
+    "dacs": "DACS (Tranheden et al. 2021) as semi-supervised segmentation: half of the ground-truth classes of a "
+            "labelled frame pasted onto an unlabelled frame; target = ground truth on the pasted pixels and mean-"
+            "teacher (0.99) pseudo-labels elsewhere, weighted by the confident fraction (p > 0.968)",
+    "lapsvm": "LapSVM (Belkin et al. 2006), primal form (Melacci & Belkin 2011): RBF kernel expansion on a 4000-crop "
+              "subset, squared hinge one-vs-rest + gamma_A ||f||_K + gamma_I f^T L f (kNN 10), Adam on the "
+              "coefficients (1000 steps)",
+    "s3vm": "S3VM, gradient form (Chapelle & Zien 2005): linear one-vs-rest SVM, squared hinge on labelled crops + "
+            "0.1 x exp(-3 f(x)^2) on unlabelled crops + class-balance penalty, Adam (2000 steps)",
     "label_spreading": "Label Spreading (Zhou et al. 2004): sklearn LabelSpreading, kNN graph (k 7), alpha 0.2",
     "laprls": "LapRLS (Belkin et al. 2006): kernel least squares (RBF) with a graph-Laplacian manifold term (kNN 10), "
               "one-vs-rest, closed form on a 4000-crop subset",
     "tsvm": "TSVM (Joachims 1999) simplified: linear SVM on the labelled crops, unlabelled crops labelled by it, then "
             "C* raised in 5 steps with pseudo-label re-assignment each step (one-vs-rest)",
 }
-CLS = ("temporal_ensembling", "ict", "fast_swa", "dash", "adamatch", "s4l")
-SEG = ("cutmix_seg", "classmix")
-CPU = ("label_spreading", "laprls", "tsvm")
+CLS = ("temporal_ensembling", "ict", "fast_swa", "dash", "adamatch", "s4l", "sntg", "dst", "debiaspl", "mpl")
+SEG = ("cutmix_seg", "classmix", "dacs")
+CPU = ("label_spreading", "laprls", "tsvm", "lapsvm", "s3vm")
 
 
 def ramp(step, total, w=10.0, frac=0.4):
@@ -100,6 +119,59 @@ def run_classical(m, run):
         gA, gI = 1e-3, 1e-2
         alpha = np.linalg.solve(J @ K + gA * nl * np.eye(len(X)) + gI * nl / len(X) ** 2 * (L @ K), Y)
         val = float((np.argmax(rbf_kernel(xte, X, gamma=g) @ alpha, 1) == yte).mean())
+    elif m in ("lapsvm", "s3vm"):
+        xt, xe = torch.tensor(xtr, dtype=torch.float32), torch.tensor(xte, dtype=torch.float32)
+        yl_ = torch.tensor(ytr[lab])
+        Yl = -torch.ones(len(lab), 36)
+        Yl[torch.arange(len(lab)), yl_] = 1
+        torch.manual_seed(777)
+        if m == "lapsvm":
+            from sklearn.metrics.pairwise import rbf_kernel
+            from sklearn.neighbors import kneighbors_graph
+            r_ = np.random.default_rng(777)
+            unl = np.setdiff1d(np.arange(len(xtr)), lab)
+            sub = np.concatenate([lab, r_.choice(unl, min(len(unl), max(0, 4000 - len(lab))), replace=False)])
+            X = xtr[sub]
+            g = 1.0 / (X.shape[1] * X.var())
+            K = torch.tensor(rbf_kernel(X, X, gamma=g), dtype=torch.float32)
+            W = kneighbors_graph(X, 10, mode="connectivity", include_self=False)
+            W = 0.5 * (W + W.T).toarray()
+            L = torch.tensor(np.diag(W.sum(1)) - W, dtype=torch.float32)
+            alpha = torch.zeros(len(X), 36, requires_grad=True)
+            b = torch.zeros(36, requires_grad=True)
+            opt = torch.optim.Adam([alpha, b], 1e-2)
+            nl = len(lab)
+            for k in range(1000):
+                f = K @ alpha + b
+                hinge = F.relu(1 - Yl * f[:nl]).pow(2).mean()
+                reg = 1e-4 * (alpha * (K @ alpha)).sum() / 36 + 1e-3 * (f * (L @ f)).sum() / (len(X) * 36)
+                loss = hinge + reg
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                if k % 25 == 0:
+                    run.log(k, loss=loss.item())
+            with torch.no_grad():
+                val = float(((torch.tensor(rbf_kernel(xte, X, gamma=g), dtype=torch.float32) @ alpha + b)
+                             .argmax(1).numpy() == yte).mean())
+        else:
+            unl = np.setdiff1d(np.arange(len(xtr)), lab)
+            Wt = torch.zeros(xt.shape[1], 36, requires_grad=True)
+            b = torch.zeros(36, requires_grad=True)
+            opt = torch.optim.Adam([Wt, b], 1e-2)
+            prior = torch.bincount(yl_, minlength=36).float() / len(lab) * 2 - 1
+            for k in range(2000):
+                fl = xt[lab] @ Wt + b
+                fu = xt[torch.from_numpy(np.random.default_rng(k).choice(unl, 1024))] @ Wt + b
+                loss = F.relu(1 - Yl * fl).pow(2).mean() + 0.1 * torch.exp(-3 * fu ** 2).mean() + \
+                    (torch.tanh(fu).mean(0) - prior).pow(2).mean() + 1e-4 * Wt.pow(2).sum()
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                if k % 25 == 0:
+                    run.log(k, loss=loss.item())
+            with torch.no_grad():
+                val = float(((xe @ Wt + b).argmax(1).numpy() == yte).mean())
     else:                                                                    # tsvm
         from sklearn.svm import LinearSVC
         unl = np.setdiff1d(np.arange(len(xtr)), lab)
@@ -149,9 +221,15 @@ def main():
         del ref_net
         net = ClsNet(36).to(dev)
         rot_head = nn.Linear(128, 4).to(dev)
-        params = list(net.parameters()) + (list(rot_head.parameters()) if m == "s4l" else [])
+        pl_head = nn.Linear(128, 36).to(dev)
+        params = list(net.parameters()) + (list(rot_head.parameters()) if m == "s4l" else []) + \
+            (list(pl_head.parameters()) if m == "dst" else [])
         opt = torch.optim.SGD(params, 0.03, momentum=0.9, nesterov=True, weight_decay=5e-4)
-        teacher = copy.deepcopy(net) if m == "ict" else None
+        teacher = copy.deepcopy(net) if m in ("ict", "sntg") else None
+        if m == "mpl":
+            student = ClsNet(36).to(dev)
+            s_opt = torch.optim.SGD(student.parameters(), 0.03, momentum=0.9, nesterov=True, weight_decay=5e-4)
+        p_hat = torch.full((36,), 1 / 36, device=dev)
         Z = torch.zeros(len(xu), 36, device=dev)
         visits = torch.zeros(len(xu), device=dev)
         swa, n_swa = None, 0
@@ -200,6 +278,48 @@ def main():
                             mask = (-(pw.max(1).values.clamp_min(1e-8).log()) < rho).float()
                 ls = F.cross_entropy(net(strong_img(x_u))[0], pw.argmax(1), reduction="none")
                 loss = loss + (min(1.0, step / (0.4 * a.steps)) if m == "adamatch" else 1.0) * (ls * mask).mean()
+            elif m == "sntg":
+                with torch.no_grad():
+                    pt = F.softmax(teacher(weak_img(x_u))[0], 1)
+                h = F.normalize(net.f(weak_img(x_u)), dim=1)
+                ps = F.softmax(net(weak_img(x_u))[0], 1)
+                k_ = min(len(h), 128)
+                hh, ll = h[:k_], pt[:k_].argmax(1)
+                d = torch.cdist(hh, hh)
+                same = (ll[:, None] == ll[None]).float()
+                g_ = (same * d ** 2 + (1 - same) * F.relu(1.0 - d) ** 2).mean()
+                loss = loss + w * F.mse_loss(ps, pt) + 0.4 * (w / 10) * g_
+            elif m == "dst":
+                with torch.no_grad():
+                    pw = F.softmax(net(weak_img(x_u))[0], 1)
+                    conf, yh = pw.max(1)
+                ls = F.cross_entropy(pl_head(net.f(strong_img(x_u))), yh, reduction="none")
+                loss = loss + (ls * (conf >= 0.95).float()).mean()
+            elif m == "debiaspl":
+                with torch.no_grad():
+                    zw = net(weak_img(x_u))[0]
+                    p_hat = 0.999 * p_hat + 0.001 * F.softmax(zw, 1).mean(0)
+                    adj = 0.5 * p_hat.clamp_min(1e-6).log()
+                    pa_ = F.softmax(zw - adj, 1)
+                    conf, yh = pa_.max(1)
+                ls = F.cross_entropy(net(strong_img(x_u))[0] + adj, yh, reduction="none")
+                loss = loss + (ls * (conf >= 0.95).float()).mean()
+            elif m == "mpl":
+                xs_ = strong_img(x_u)
+                zt_s = net(xs_)[0]
+                with torch.no_grad():
+                    pt_w = F.softmax(net(weak_img(x_u))[0], 1)
+                    yh = zt_s.argmax(1)
+                    before = F.cross_entropy(student(weak_img(x_l))[0], y_l).item()
+                s_loss = F.cross_entropy(student(xs_)[0], yh)
+                s_opt.zero_grad()
+                s_loss.backward()
+                s_opt.step()
+                with torch.no_grad():
+                    after = F.cross_entropy(student(weak_img(x_l))[0], y_l).item()
+                h_ = before - after
+                uda = (pt_w.max(1).values >= 0.95).float() * F.cross_entropy(zt_s, pt_w.argmax(1), reduction="none")
+                loss = loss + w / 10 * uda.mean() + h_ * F.cross_entropy(zt_s, yh)
             elif m == "s4l":
                 xa = torch.cat([x_l, x_u[: a.bs]])
                 r = torch.randint(0, 4, (len(xa),), device=dev)
@@ -225,6 +345,8 @@ def main():
                 run.log(step, loss=loss.item())
             if run.out_of_time():
                 break
+        if m == "mpl":
+            net = student
         if swa is not None:                                         # recompute BN statistics for the average
             for mod in swa.modules():
                 if isinstance(mod, nn.BatchNorm2d):
@@ -275,6 +397,21 @@ def main():
                 conf, lbl = pm.max(1)
                 ls = F.cross_entropy(net(colour_strong(xm)), lbl, reduction="none")
                 loss = loss + (ls * (conf > 0.95).float()).mean()
+            elif m == "dacs":
+                mk = torch.zeros_like(y, dtype=torch.float)
+                for k in range(bs):
+                    cls = torch.unique(y[k])
+                    cls = cls[cls != 255]
+                    if len(cls):
+                        pick = cls[torch.randperm(len(cls), device=dev)[: max(1, len(cls) // 2)]]
+                        mk[k] = torch.isin(y[k], pick).float()
+                xm = x * mk[:, None] + ub * (1 - mk[:, None])
+                conf_b, lbl_b = pb.max(1)
+                lbl = torch.where(mk > 0, y, lbl_b)
+                wgt = (conf_b > 0.968).float().mean((1, 2), keepdim=True)
+                wmap = torch.where(mk > 0, torch.ones_like(mk), wgt.expand_as(mk))
+                ls = F.cross_entropy(net(colour_strong(xm)), lbl, ignore_index=255, reduction="none")
+                loss = loss + (ls * wmap).mean()
             else:                                                               # classmix
                 la = pa.argmax(1)
                 mask = torch.zeros_like(la, dtype=torch.float)
