@@ -72,7 +72,18 @@ NOTES = {
             "C* raised in 5 steps with pseudo-label re-assignment each step (one-vs-rest)",
 }
 CLS = ("temporal_ensembling", "ict", "fast_swa", "dash", "adamatch", "s4l", "sntg", "dst", "debiaspl", "mpl")
-SEG = ("cutmix_seg", "classmix", "dacs")
+NOTES.update({
+    "cct": "CCT (Ouali et al. 2020): main decoder + 3 auxiliary decoders on perturbed encoder features of unlabelled "
+           "frames (feature noise x U(0.7, 1.3), feature dropout 0.5, spatial dropout 0.5); MSE of their softmax to "
+           "the main decoder's detached softmax, weight ramped to 1 over the first 40 %",
+    "reco": "ReCo (Liu et al. 2022): mean teacher (0.99) pseudo labels (>= 0.95) on strong-augmented unlabelled "
+            "frames + regional contrast on the 64-d projection: per present class 64 sampled hard pixels (low "
+            "confidence), positive = class mean key, 256 negative keys sampled from other classes, temperature 0.5",
+    "corrmatch": "CorrMatch (Sun et al. 2024) reduced: mean teacher (0.99); the teacher's probabilities are refined "
+                 "by correlation propagation (feature affinity softmax(f f^T / 0.1) at 1/8 resolution) and the "
+                 "refined map is used for pseudo labels (>= 0.95) on the strong view; no threshold adaptation",
+})
+SEG = ("cutmix_seg", "classmix", "dacs", "cct", "reco", "corrmatch")
 CPU = ("label_spreading", "laprls", "tsvm", "lapsvm", "s3vm")
 
 
@@ -377,7 +388,8 @@ def main():
         del ref_net
         net = SegNet().to(dev)
         teacher = copy.deepcopy(net)
-        opt = torch.optim.AdamW(net.parameters(), 1e-3, weight_decay=1e-4)
+        aux = nn.ModuleList([copy.deepcopy(net.head) for _ in range(3)]) if m == "cct" else nn.ModuleList()
+        opt = torch.optim.AdamW(list(net.parameters()) + list(aux.parameters()), 1e-3, weight_decay=1e-4)
         for step in range(a.steps):
             i = torch.from_numpy(rng.choice(len(xl), bs)).to(dev)
             x, y = to_x(xl[i]), yl[i]
@@ -390,7 +402,56 @@ def main():
                 teacher.eval()
                 pa, pb = F.softmax(teacher(ua), 1), F.softmax(teacher(ub), 1)
                 teacher.train()
-            if m == "cutmix_seg":
+            if m == "cct":
+                fu = net.enc(ua)
+                with torch.no_grad():
+                    pmain = F.softmax(net.head(fu), 1)
+                perts = [fu * torch.empty_like(fu).uniform_(0.7, 1.3), F.dropout(fu, 0.5),
+                         F.dropout2d(fu, 0.5)]
+                lc = sum(F.mse_loss(F.softmax(h(fp), 1), pmain) for h, fp in zip(aux, perts)) / 3
+                loss = loss + min(1.0, step / (0.4 * a.steps)) * lc
+            elif m in ("reco", "corrmatch"):
+                with torch.no_grad():
+                    teacher.eval()
+                    if m == "corrmatch":
+                        ft = teacher.enc(ua)
+                        lt = teacher.head(ft)
+                        fn_ = F.normalize(ft.flatten(2), dim=1)
+                        aff = torch.softmax(fn_.transpose(1, 2) @ fn_ / 0.1, -1)          # [B, HW, HW]
+                        pt = F.softmax(lt, 1).flatten(2)
+                        pr = (pt @ aff.transpose(1, 2)).view_as(lt)
+                        pa = F.interpolate(pr, size=ua.shape[-2:], mode="bilinear", align_corners=False)
+                    teacher.train()
+                conf, lbl = pa.max(1)
+                out, emb = net(colour_strong(ua), emb=True)
+                loss = loss + (F.cross_entropy(out, lbl, reduction="none") * (conf > 0.95).float()).mean()
+                if m == "reco":
+                    lsmall = F.interpolate(lbl[:, None].float(), size=emb.shape[-2:], mode="nearest")[:, 0].long()
+                    csmall = F.interpolate(conf[:, None], size=emb.shape[-2:], mode="nearest")[:, 0]
+                    _, embl = net(x, emb=True)
+                    ysmall = F.interpolate(y[:, None].float(), size=embl.shape[-2:], mode="nearest")[:, 0].long()
+                    E = torch.cat([embl.permute(0, 2, 3, 1).reshape(-1, 64), emb.permute(0, 2, 3, 1).reshape(-1, 64)])
+                    Y = torch.cat([ysmall.flatten(), torch.where(csmall.flatten() > 0.95, lsmall.flatten(),
+                                                                 torch.full_like(lsmall.flatten(), 255))])
+                    C = torch.cat([torch.ones_like(ysmall.flatten()).float(), csmall.flatten()])
+                    valid = Y != 255
+                    E, Y, C = E[valid], Y[valid], C[valid]
+                    cls = torch.unique(Y)
+                    if len(cls) > 1:
+                        keys = torch.stack([E[Y == c].mean(0) for c in cls]).detach()
+                        lr_ = 0
+                        for ci, c in enumerate(cls):
+                            idx = torch.where(Y == c)[0]
+                            hard = idx[C[idx].argsort()[:64]]
+                            other = torch.where(Y != c)[0]
+                            neg = E[other[torch.randint(0, len(other), (256,), device=dev)]].detach()
+                            q = E[hard]
+                            lp = (q * F.normalize(keys[ci], dim=0)).sum(1, keepdim=True) / 0.5
+                            ln = q @ neg.T / 0.5
+                            lr_ = lr_ + F.cross_entropy(torch.cat([lp, ln], 1),
+                                                        torch.zeros(len(q), dtype=torch.long, device=dev))
+                        loss = loss + lr_ / len(cls)
+            elif m == "cutmix_seg":
                 box = cutmix_box(bs, ua.shape[2], ua.shape[3], dev, p=1.0)
                 xm = ua * (1 - box) + ub * box
                 pm = pa * (1 - box) + pb * box
